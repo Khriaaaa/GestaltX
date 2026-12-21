@@ -2,11 +2,23 @@
 // Copyright (C) 2026 huamidev
 import SwiftUI
 
+private enum IncomingShareOffer {
+    case plist(PlistImportOffer)
+    case wallpaper(SharedWallpaperOffer)
+}
+
 struct ContentView: View {
     @StateObject private var model = GestaltManager()
+    @StateObject private var systemSettings = SystemSettingsModel()
+    @StateObject private var customizations = CustomizationModel()
+    @StateObject private var launchCatalog = LaunchArtworkCatalogModel()
+    @ObservedObject private var starPrompt = StarPromptController.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var importOffer: PlistImportOffer?
     @State private var showsImportConfirmation = false
+    @State private var wallpaperOffer: SharedWallpaperOffer?
+    @State private var showsWallpaperConfirmation = false
+    @State private var showsSharedWallpapers = false
     @State private var isCheckingSharedImport = false
     @State private var pendingSharedImport = false
     @State private var capturingDirectImports = 0
@@ -46,11 +58,20 @@ struct ContentView: View {
         .sheet(isPresented: Binding(get: { !acceptedWelcome && !isPreviewSession }, set: { _ in })) {
             WelcomeView { acceptedWelcome = true }
         }
+        .sheet(isPresented: $starPrompt.isPresented, onDismiss: { starPrompt.sheetDismissed() }) {
+            StarPromptView(controller: starPrompt)
+        }
         .sheet(item: $sharesFile, onDismiss: {
             activeExport?.cleanUp()
             activeExport = nil
         }) { ShareSheet(export: $0) }
         .sheet(isPresented: $showsChanges) { ChangeReviewView().environmentObject(model) }
+        .sheet(isPresented: $showsSharedWallpapers) {
+            NavigationStack {
+                WallpapersView(model: customizations)
+                    .toolbar { ToolbarItem(placement: .topBarTrailing) { Button(L("Done")) { showsSharedWallpapers = false } } }
+            }
+        }
         .fullScreenCover(isPresented: $model.isRespringing) { NeoSpringView() }
         .alert(L("GestaltX"), isPresented: Binding(get: { model.message != nil && !showsChanges }, set: { if !$0 { model.message = nil } })) {
             Button(L("OK"), role: .cancel) { model.message = nil }
@@ -79,6 +100,40 @@ struct ContentView: View {
         } message: {
             Text(verbatim: (importOffer?.name ?? "") + "\n\n" + L("This plist has been verified for this device. Import it?"))
         }
+        .alert(L("Import Wallpaper"), isPresented: $showsWallpaperConfirmation) {
+            Button(L("Cancel"), role: .cancel) {
+                if let offer = wallpaperOffer {
+                    do { try offer.inbox.acknowledge(offer.entry) } catch { model.message = error.localizedDescription }
+                    offer.cleanUp()
+                }
+                wallpaperOffer = nil
+                pendingSharedImport = true
+            }
+            Button(L("Import")) {
+                guard let offer = wallpaperOffer else { return }
+                wallpaperOffer = nil
+                isCheckingSharedImport = true
+                Task {
+                    let imported = await customizations.importWallpaper(offer.file, id: offer.id)
+                    if imported {
+                        do {
+                            try offer.inbox.acknowledge(offer.entry)
+                            showsSharedWallpapers = true
+                        } catch { model.message = error.localizedDescription }
+                    } else {
+                        model.message = customizations.message
+                        customizations.message = nil
+                        offer.inbox.reject(offer.entry)
+                    }
+                    offer.cleanUp()
+                    pendingSharedImport = true
+                    isCheckingSharedImport = false
+                    await resumeSharedImports()
+                }
+            }
+        } message: {
+            Text(verbatim: (wallpaperOffer?.name ?? "") + "\n\n" + L("Import this wallpaper pack? It will be added to Wallpaper Settings."))
+        }
         .alert(L("Restore Imported Plist"), isPresented: $asksImportedRestore) {
             Button(L("Cancel"), role: .cancel) {}
             Button(L("Restore"), role: .destructive) { Task { await model.restoreImportedPlist() } }
@@ -91,13 +146,15 @@ struct ContentView: View {
             Text(L("Share this device's plist to GestaltX to edit its keys and values or restore a verified backup. Export a copy from GestaltX first to keep a device-bound proof."))
         }
         .onOpenURL { url in
-            if url.scheme?.lowercased() == "gestaltx", url.host == "share" {
+            if url.scheme?.lowercased() == SharedAppGroups.hostURLScheme.lowercased(), url.host == "share" {
                 Task { await checkSharedImport() }
             } else if url.isFileURL {
                 do {
                     // Own the bytes before deferring presentation. The same
                     // durable confirmation queue handles Files and share events.
-                    let capture = DirectFileImports.capture(url, in: try DirectFileImports.inbox())
+                    let capture = SharedPlistInbox.isWallpaperName(url.lastPathComponent)
+                        ? SharedWallpaperImports.capture(url, in: try SharedWallpaperImports.inbox())
+                        : DirectFileImports.capture(url, in: try DirectFileImports.inbox())
                     capturingDirectImports += 1
                     pendingSharedImport = true
                     Task {
@@ -117,19 +174,29 @@ struct ContentView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active && !isPreviewSession { Task { await checkSharedImport() } }
+            if phase == .active && !isPreviewSession {
+                launchCatalog.refreshIfLoaded()
+                Task { await checkSharedImport() }
+            }
         }
         .onChange(of: canPresentSharedImport) { _, ready in
             if ready && pendingSharedImport && !isCheckingSharedImport {
                 Task { await resumeSharedImports() }
             }
         }
+        .task(id: acceptedWelcome) {
+            if acceptedWelcome && !isPreviewSession { await launchCatalog.migrateBackups() }
+        }
         .onChange(of: acceptedWelcome) { _, accepted in
-            if accepted && !isPreviewSession { Task { await autoRead(); showShareNoticeIfNeeded() } }
+            if accepted && !isPreviewSession {
+                Task { await autoRead(); showShareNoticeIfNeeded() }
+                starPrompt.startIfEligible()
+            }
         }
         .task {
             guard !didStart else { return }
             didStart = true
+            if acceptedWelcome && !isPreviewSession { starPrompt.startIfEligible() }
             await model.reloadBackups()
             #if targetEnvironment(simulator)
             let arguments = ProcessInfo.processInfo.arguments
@@ -173,6 +240,8 @@ struct ContentView: View {
 
     private var canPresentSharedImport: Bool {
         acceptedWelcome && !model.isBusy && model.changeCount == 0 && importOffer == nil
+            && wallpaperOffer == nil && !showsWallpaperConfirmation && !showsSharedWallpapers
+            && !customizations.busy && !customizations.isPresenting && customizations.message == nil
             && !showsImportConfirmation && !showsChanges && !model.isRespringing
             && sharesFile == nil && !asksRespring && !asksImportedRestore
             && !showsShareNotice && model.message == nil
@@ -191,9 +260,10 @@ struct ContentView: View {
     @discardableResult
     private func checkSharedImport() async -> Bool {
         guard acceptedWelcome else { return false }
-        guard !isCheckingSharedImport, importOffer == nil else { return true }
+        guard !isCheckingSharedImport, importOffer == nil, wallpaperOffer == nil else { return true }
         do {
-            let inboxes = [try DirectFileImports.inbox()] + SharedAppGroups.inboxes
+            let inboxes = [try DirectFileImports.inbox(), try SharedWallpaperImports.inbox()]
+                + SharedAppGroups.inboxes + SharedAppGroups.wallpaperInboxes
             let entries = try SharedImportQueue.snapshot(in: inboxes)
             guard !entries.isEmpty else {
                 pendingSharedImport = capturingDirectImports > 0
@@ -203,7 +273,7 @@ struct ContentView: View {
                 let firstNotice = !pendingSharedImport
                 pendingSharedImport = true
                 if model.changeCount > 0 && firstNotice && model.message == nil {
-                    model.message = L("A shared plist is waiting. Save or discard your current changes, then import it.")
+                    model.message = L("A shared file is waiting. Save or discard your current changes, then import it.")
                 }
                 return true
             }
@@ -212,9 +282,21 @@ struct ContentView: View {
             defer { isCheckingSharedImport = false }
             selectedTab = 0
             sharedImportNoticeShown = true
-            let selection: SharedImportQueue.Selection<PlistImportOffer> = await SharedImportQueue.next(in: entries) { inbox, entry in
+            let selection: SharedImportQueue.Selection<IncomingShareOffer> = await SharedImportQueue.next(in: entries) { inbox, entry in
                 guard canPresentSharedImport else { return .deferred(nil) }
-                return await model.prepareSharedPlist(entry, from: inbox)
+                if inbox.kind == .wallpaper {
+                    do { return .ready(.wallpaper(try await SharedWallpaperImports.prepare(entry, from: inbox))) }
+                    catch {
+                        if SharedPlistError.canRetry(error) { return .deferred(error.localizedDescription) }
+                        inbox.reject(entry)
+                        return .rejected(error.localizedDescription)
+                    }
+                }
+                switch await model.prepareSharedPlist(entry, from: inbox) {
+                case .ready(let offer): return .ready(.plist(offer))
+                case .deferred(let message): return .deferred(message)
+                case .rejected(let message): return .rejected(message)
+                }
             }
             switch selection {
             case .ready(let offer):
@@ -222,12 +304,15 @@ struct ContentView: View {
                 // presentation after that await; the unacknowledged inbox file
                 // remains available when the new modal/busy gate clears.
                 guard canPresentSharedImport else {
+                    if case .wallpaper(let wallpaper) = offer { wallpaper.cleanUp() }
                     pendingSharedImport = true
                     return true
                 }
-                importOffer = offer
                 pendingSharedImport = true
-                showsImportConfirmation = true
+                switch offer {
+                case .plist(let plist): importOffer = plist; showsImportConfirmation = true
+                case .wallpaper(let wallpaper): wallpaperOffer = wallpaper; showsWallpaperConfirmation = true
+                }
             case .deferred(let message):
                 // A UI/busy gate can resume automatically. An unavailable device
                 // identity waits for the next foreground/share event, avoiding
@@ -273,6 +358,11 @@ struct ContentView: View {
                     Label(L(model.isBusy ? "Reading…" : model.hasDocument ? "Read Again" : "Read MobileGestalt"), systemImage: "arrow.clockwise")
                 }.disabled(model.isBusy || model.changeCount > 0)
             }
+            Section(L("Device Pairing")) {
+                NavigationLink { DeviceConnectionView() } label: {
+                    Label(L("Pairing & Device Connection"), systemImage: "link.badge.plus")
+                }
+            }
             Section("MobileGestalt") {
                 ForEach(CapabilityCategory.allCases) { category in
                     NavigationLink { CategoryView(category: category) } label: {
@@ -280,6 +370,23 @@ struct ContentView: View {
                     }
                     .disabled(!model.hasDocument || model.isBusy)
                 }
+            }
+            Section(L("Customization")) {
+                NavigationLink { SystemSettingsView(model: systemSettings) } label: {
+                    Label(L("System Settings"), systemImage: "gearshape")
+                }.disabled(model.isBusy)
+                NavigationLink { WallpapersView(model: customizations) } label: {
+                    Label(L("Wallpaper Settings"), systemImage: "photo.on.rectangle.angled")
+                }.disabled(model.isBusy)
+                NavigationLink { LaunchArtworkApplicationsView(customizations: customizations, catalog: launchCatalog) } label: {
+                    Label(L("App Launch Images"), systemImage: "app.badge")
+                }
+                NavigationLink { AppSoundApplicationsView(customizations: customizations) } label: {
+                    Label(L("App Audio Library"), systemImage: "bell.badge")
+                }.disabled(model.isBusy)
+                NavigationLink { DialerThemerView() } label: {
+                    Label(L("Dialer Themer"), systemImage: "circle.grid.3x3")
+                }.disabled(model.isBusy)
             }
             Section(L("Actions")) {
                 if model.snapshot?.source == .local && model.snapshot?.ownershipVerified == true {
@@ -292,9 +399,14 @@ struct ContentView: View {
                         Spacer()
                         if model.changeCount > 0 { Text(String(model.changeCount)).foregroundStyle(.secondary) }
                     }
-                }.disabled(model.changeCount == 0 || model.isBusy)
-                Button(L("Discard Changes"), role: .destructive) { model.clearStaged() }
-                    .disabled(model.changeCount == 0 || model.isBusy)
+                    .foregroundStyle(model.changeCount == 0 || model.isBusy ? Color(uiColor: .tertiaryLabel) : Color.blue)
+                }
+                .disabled(model.changeCount == 0 || model.isBusy)
+                Button(role: .destructive) { model.clearStaged() } label: {
+                    Label(L("Discard Changes"), systemImage: "xmark")
+                        .foregroundStyle(model.changeCount == 0 || model.isBusy ? Color(uiColor: .tertiaryLabel) : Color.red)
+                }
+                .disabled(model.changeCount == 0 || model.isBusy)
                 Button { Task { await model.backup() } } label: { Label(L("Create Backup"), systemImage: "externaldrive.badge.plus") }
                     .disabled(!model.hasDocument || model.isBusy)
                 Button {
@@ -318,6 +430,7 @@ struct CategoryView: View {
     let category: CapabilityCategory
     @EnvironmentObject private var model: GestaltManager
     @State private var asksInternalBuild = false
+    @State private var asksHardwareRestore = false
     var body: some View {
         Form {
             if category == .display {
@@ -326,6 +439,7 @@ struct CategoryView: View {
                         Text(L("Keep Current")).tag(0)
                         Text("iPhone 14 Pro · 2556").tag(2556)
                         Text("iPhone 14 Pro Max · 2796").tag(2796)
+                        Text("iPhone Air · 2736").tag(2736)
                         Text("iPhone 16 Pro · 2622").tag(2622)
                         Text("iPhone 16 Pro Max · 2868").tag(2868)
                     }
@@ -348,6 +462,14 @@ struct CategoryView: View {
                 }.disabled(model.artworkEditingError != nil)
             }
             if category == .intelligence {
+                if model.snapshot?.source == .local && model.snapshot?.ownershipVerified == true {
+                    Section {
+                        Button(L("Restore Hardware Identity"), role: .destructive) { asksHardwareRestore = true }
+                            .disabled(model.changeCount > 0)
+                    } footer: {
+                        Text(L("Restore only the original product, board, CPU and model number from this backup. AI and region settings are kept. Restart and test Face ID and dictation afterward."))
+                    }
+                }
                 Section {
                     Picker(L("Region Code"), selection: $model.regionCodeID) {
                         ForEach(RegionPreset.all) { Text(L($0.title)).tag($0.id) }
@@ -399,7 +521,11 @@ struct CategoryView: View {
                             if capability.id == "dynamicIsland" && $0 != .keep { model.subtype = 0 }
                         }
                     )) {
-                        ForEach(PresetChoice.allCases) { Text(L($0.title)).tag($0) }
+                        ForEach(capability.availableChoices) { choice in
+                            let title = capability.id == "siriOnDevice" && choice == .disable
+                                ? "Restore Original" : choice.title
+                            Text(L(title)).tag(choice)
+                        }
                     } label: {
                         HStack(spacing: 6) {
                             Text(L(capability.title))
@@ -409,7 +535,7 @@ struct CategoryView: View {
                             }
                         }
                     }.pickerStyle(.menu)
-                    if capability.requiresEnableConfirmation {
+                    if capability.requiresEnableConfirmation || capability.id == "siriOnDevice" || capability.id == "siriAIMode" {
                         Text(L(capability.detail)).font(.caption).foregroundStyle(.secondary)
                     }
                     HStack(alignment: .firstTextBaseline) {
@@ -438,6 +564,12 @@ struct CategoryView: View {
             }
         }
         .navigationTitle(L(category.rawValue)).disabled(model.isBusy)
+        .alert(L("Restore Hardware Identity"), isPresented: $asksHardwareRestore) {
+            Button(L("Cancel"), role: .cancel) {}
+            Button(L("Restore"), role: .destructive) { Task { await model.restoreHardwareIdentity() } }
+        } message: {
+            Text(L("Restore only the original product, board, CPU and model number from this backup. AI and region settings are kept. Restart and test Face ID and dictation afterward."))
+        }
         .alert(L("Enable Internal Build?"), isPresented: $asksInternalBuild) {
             Button(L("Cancel"), role: .cancel) {}
             Button(L("Enable"), role: .destructive) {
@@ -501,11 +633,15 @@ struct WAPIPresetRow: View {
     }
     var body: some View {
         if supported {
-            Picker("WAPI", selection: Binding(get: { model.wapiChoice }, set: { model.stageWAPI($0) })) {
-                ForEach(WAPIChoice.allCases) { choice in Text(choice.title).tag(choice) }
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("WAPI", selection: Binding(get: { model.wapiChoice }, set: { model.stageWAPI($0) })) {
+                    ForEach(WAPIChoice.allCases) { choice in Text(choice.title).tag(choice) }
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("wapi-choice")
+                Text(L("Disabling may show a Wi-Fi entry instead of WLAN. Restart to apply."))
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            .pickerStyle(.menu)
-            .accessibilityIdentifier("wapi-choice")
         } else {
             LabeledContent("WAPI") { Text(L("Unsupported")).foregroundStyle(.secondary) }
         }
@@ -518,12 +654,15 @@ struct FieldsView: View {
     @State private var draft: FieldDraft?
     @State private var deletesKey: String?
     private var keys: [String] {
-        (model.preview?.extra.keys.sorted() ?? []).filter { key in
-            search.isEmpty || key.localizedCaseInsensitiveContains(search) || valueText(key).localizedCaseInsensitiveContains(search)
+        // Preview applies staged presets. Reuse one snapshot while filtering so each value
+        // lookup does not rebuild the complete document on the main actor.
+        let extra = model.preview?.extra ?? [:]
+        return extra.keys.sorted().filter { key in
+            search.isEmpty || key.localizedCaseInsensitiveContains(search) || valueText(key, in: extra).localizedCaseInsensitiveContains(search)
         }
     }
-    private func valueText(_ key: String) -> String {
-        guard let value = model.preview?.extra[key] else { return "" }
+    private func valueText(_ key: String, in extra: [String: Any]? = nil) -> String {
+        guard let value = (extra ?? model.preview?.extra)?[key] else { return "" }
         let type = PlistValueKind.detect(value)
         if type == .data { return String(format: L("%lld bytes"), Int64((value as? Data)?.count ?? 0)) }
         return type.text(for: value)
@@ -677,6 +816,7 @@ struct BackupsView: View {
     @EnvironmentObject private var model: GestaltManager
     @State private var restores: BackupRecord?
     @State private var deletes: BackupRecord?
+    @State private var hardwareRestore: BackupRecord?
     var body: some View {
         List {
             Section {
@@ -710,6 +850,11 @@ struct BackupsView: View {
                             Button(L("Restore")) { restores = record }
                                 .disabled(model.changeCount > 0 || !model.hasDocument || (model.sourceIsDevice && record.source != .device))
                         }.font(.subheadline).buttonStyle(.borderless).padding(.top, 6)
+                        if record.source == .device && record.sha256 != nil {
+                            Button(L("Restore Hardware Identity")) { hardwareRestore = record }
+                                .font(.subheadline).buttonStyle(.borderless)
+                                .disabled(model.changeCount > 0 || !model.sourceIsDevice)
+                        }
                     }.padding(.vertical, 6)
                 }.swipeActions(allowsFullSwipe: false) { Button(L("Delete")) { deletes = record }.tint(.red) }
             }
@@ -726,11 +871,29 @@ struct BackupsView: View {
             Button(L("Cancel"), role: .cancel) { deletes = nil }
             Button(L("Delete"), role: .destructive) { if let record = deletes { Task { await model.deleteBackup(record) } }; deletes = nil }
         } message: { Text(L("This removes the local backup permanently. It does not change the device file.")) }
+        .alert(L("Restore Hardware Identity"), isPresented: Binding(get: { hardwareRestore != nil }, set: { if !$0 { hardwareRestore = nil } })) {
+            Button(L("Cancel"), role: .cancel) { hardwareRestore = nil }
+            Button(L("Restore"), role: .destructive) {
+                if let record = hardwareRestore { Task { await model.restoreHardwareIdentity(from: record) } }
+                hardwareRestore = nil
+            }
+        } message: {
+            Text(L("Restore only the original product, board, CPU and model number from this backup. AI and region settings are kept. Restart and test Face ID and dictation afterward."))
+        }
     }
 }
 
 struct SessionLogView: View {
     @EnvironmentObject private var model: GestaltManager
+    @State private var export: TemporaryExport?
+
+    private func shareLog() {
+        let text = model.logs.joined(separator: "\n") + "\n"
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let name = "GestaltX-session-\(Int(Date.now.timeIntervalSince1970)).log"
+        export = try? TemporaryExport(data: Data(text.utf8), name: name)
+    }
+
     var body: some View {
         ScrollView {
             Text(model.logs.isEmpty ? L("No activity yet.") : model.logs.joined(separator: "\n"))
@@ -739,7 +902,17 @@ struct SessionLogView: View {
                 .environment(\.layoutDirection, .leftToRight)
         }
         .navigationTitle(L("Session Log"))
-        .toolbar { Button(L("Clear")) { model.clearLog() } }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { shareLog() } label: { Image(systemName: "square.and.arrow.up") }
+                    .disabled(model.logs.isEmpty)
+                    .accessibilityLabel(L("Share Log"))
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(L("Clear")) { model.clearLog() }
+            }
+        }
+        .sheet(item: $export) { ShareSheet(export: $0) }
     }
 }
 
